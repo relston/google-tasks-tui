@@ -4,6 +4,15 @@ Notable changes to google-tasks-tui, newest first. Entries are grouped by
 date. Open work is tracked in
 [GitHub issues](https://github.com/relston/google-tasks-tui/issues).
 
+## 2026-11-30
+
+### Fixed
+
+- TUI mutations check Google's reply against the request before applying
+  (`Patch`, `Create`, `PatchList`, `CreateList`). A mismatched task id,
+  parent, or list no longer appends a stray row; the board restores the
+  pre-mutation copy and enters read-only recovery (#1).
+
 ## 2026-11-25
 
 ### Changed

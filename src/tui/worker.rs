@@ -7,6 +7,7 @@ use crate::google::{CreateTask, Error, ListPatch, MoveTask, TaskPatch, TasksApi}
 use crate::model::{Task, TaskList};
 
 /// A change to make in Google.
+#[derive(Clone)]
 pub(super) enum Op {
     Patch {
         list: String,
@@ -114,6 +115,37 @@ pub(super) fn worker<A: TasksApi>(mut client: A, commands: Receiver<Cmd>, output
                 }
             }
         }
+    }
+}
+
+/// Compare Google's outcome to the op that produced it.
+///
+/// Upsert paths append unknown IDs, so a mismatched response must not be
+/// applied. Ops that reload the whole list (`MoveToList`, `Place`,
+/// `ClearCompleted`) are unchecked here.
+pub(super) fn outcome_mismatch(op: &Op, outcome: &Outcome) -> Option<&'static str> {
+    match op {
+        Op::Patch { task, .. } => match outcome.upserted.as_slice() {
+            [(_, returned)] if returned.id == *task => None,
+            _ => Some("Google returned a different task"),
+        },
+        Op::Create { parent, .. } => match outcome.upserted.as_slice() {
+            [(_, returned)] if returned.parent == *parent => None,
+            _ => Some("Google returned a task with a different parent"),
+        },
+        Op::PatchList { list, .. } => match outcome.upserted_lists.as_slice() {
+            [returned] if returned.id == *list => None,
+            _ => Some("Google returned a different list"),
+        },
+        Op::CreateList { .. } => match outcome.upserted_lists.as_slice() {
+            [_] => None,
+            _ => Some("Google returned an unexpected list response"),
+        },
+        Op::Delete { .. }
+        | Op::MoveToList { .. }
+        | Op::Place { .. }
+        | Op::DeleteList { .. }
+        | Op::ClearCompleted { .. } => None,
     }
 }
 
@@ -239,6 +271,12 @@ mod tests {
         calls: Arc<Mutex<Vec<String>>>,
         fail_move: Option<String>,
         fail_tasks: bool,
+        /// Return a different task id than the patch requested.
+        wrong_patch_id: bool,
+        /// Return a create with no parent even when one was requested.
+        drop_create_parent: bool,
+        /// Return a different list id than the rename requested.
+        wrong_patch_list_id: bool,
     }
 
     impl Fake {
@@ -284,7 +322,11 @@ mod tests {
         ) -> Result<Task> {
             self.record(format!("patch:{list_id}:{task_id}:{}", etag.unwrap_or("")));
             Ok(Task {
-                id: task_id.into(),
+                id: if self.wrong_patch_id {
+                    "other".into()
+                } else {
+                    task_id.into()
+                },
                 ..Default::default()
             })
         }
@@ -303,6 +345,11 @@ mod tests {
             Ok(Task {
                 id: "created".into(),
                 title: task.title.clone(),
+                parent: if self.drop_create_parent {
+                    None
+                } else {
+                    parent.map(str::to_string)
+                },
                 ..Default::default()
             })
         }
@@ -349,7 +396,11 @@ mod tests {
             _etag: Option<&str>,
         ) -> Result<TaskList> {
             Ok(TaskList {
-                id: list_id.into(),
+                id: if self.wrong_patch_list_id {
+                    "other-list".into()
+                } else {
+                    list_id.into()
+                },
                 title: patch.title.clone(),
                 ..Default::default()
             })
@@ -665,6 +716,93 @@ mod tests {
 
         assert_eq!(fake.calls(), ["move:source:parent:destination::"]);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn fake_patch_with_wrong_id_is_flagged() {
+        let op = Op::Patch {
+            list: "list".into(),
+            task: "task".into(),
+            patch: TaskPatch::default(),
+            etag: String::new(),
+        };
+        let (_, result) = run(
+            Fake {
+                wrong_patch_id: true,
+                ..Fake::default()
+            },
+            op.clone(),
+        );
+        let outcome = result.unwrap();
+        assert_eq!(
+            outcome_mismatch(&op, &outcome),
+            Some("Google returned a different task")
+        );
+    }
+
+    #[test]
+    fn fake_create_dropping_parent_is_flagged() {
+        let op = Op::Create {
+            list: "list".into(),
+            task: CreateTask {
+                title: "child".into(),
+                ..Default::default()
+            },
+            parent: Some("parent".into()),
+        };
+        let (_, result) = run(
+            Fake {
+                drop_create_parent: true,
+                ..Fake::default()
+            },
+            op.clone(),
+        );
+        let outcome = result.unwrap();
+        assert_eq!(
+            outcome_mismatch(&op, &outcome),
+            Some("Google returned a task with a different parent")
+        );
+    }
+
+    #[test]
+    fn fake_patch_list_with_wrong_id_is_flagged() {
+        let op = Op::PatchList {
+            list: "list".into(),
+            title: "Renamed".into(),
+            etag: String::new(),
+        };
+        let (_, result) = run(
+            Fake {
+                wrong_patch_list_id: true,
+                ..Fake::default()
+            },
+            op.clone(),
+        );
+        let outcome = result.unwrap();
+        assert_eq!(
+            outcome_mismatch(&op, &outcome),
+            Some("Google returned a different list")
+        );
+    }
+
+    #[test]
+    fn create_list_requires_exactly_one_upserted_list() {
+        let op = Op::CreateList {
+            title: "Inbox".into(),
+        };
+        assert_eq!(
+            outcome_mismatch(&op, &Outcome::default()),
+            Some("Google returned an unexpected list response")
+        );
+        let ok = Outcome {
+            upserted_lists: vec![TaskList {
+                id: "new".into(),
+                title: "Inbox".into(),
+                ..Default::default()
+            }],
+            ..Outcome::default()
+        };
+        assert_eq!(outcome_mismatch(&op, &ok), None);
     }
 
     #[test]

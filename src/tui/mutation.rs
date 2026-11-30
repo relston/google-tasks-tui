@@ -11,7 +11,7 @@ use super::columns::{visible_rows, Column};
 use super::editor::{Edit, EditTarget, FieldId};
 use super::list_edit::ListEdit;
 use super::sync::{LoadState, SyncState};
-use super::worker::{Cmd, Op, Outcome, Warning};
+use super::worker::{outcome_mismatch, Cmd, Op, Outcome, Warning};
 
 /// A reorder in flight, so more presses on the same task can wait for it.
 pub(super) struct Reorder {
@@ -32,6 +32,8 @@ pub(super) struct PendingOperation {
     pub(super) id: u64,
     /// Names the operation in messages, as in "save failed: …".
     label: &'static str,
+    /// The op sent to the worker; used to check Google's reply.
+    op: Op,
     /// The affected lists as they were before the change on screen.
     before: Vec<(String, Vec<Task>)>,
     /// List metadata before a rename (title / etag).
@@ -51,6 +53,11 @@ impl PendingOperation {
         Self {
             id,
             label: "save",
+            op: Op::Delete {
+                list: String::new(),
+                task: String::new(),
+                etag: String::new(),
+            },
             before: Vec::new(),
             list_meta_before: None,
             removed_list: None,
@@ -82,19 +89,17 @@ impl App {
         for list_id in lists {
             self.rebuild_column(list_id);
         }
-        self.send(
-            PendingOperation {
-                id: 0,
-                label,
-                before,
-                list_meta_before: None,
-                removed_list: None,
-                draft: None,
-                list_draft: None,
-                reorder: None,
-            },
+        self.send(PendingOperation {
+            id: 0,
+            label,
             op,
-        )
+            before,
+            list_meta_before: None,
+            removed_list: None,
+            draft: None,
+            list_draft: None,
+            reorder: None,
+        })
     }
 
     /// Rename a list on screen and send the patch.
@@ -119,19 +124,17 @@ impl App {
                 column.list = list;
             }
         }
-        self.send(
-            PendingOperation {
-                id: 0,
-                label,
-                before: Vec::new(),
-                list_meta_before: Some(before),
-                removed_list: None,
-                draft: None,
-                list_draft: None,
-                reorder: None,
-            },
+        self.send(PendingOperation {
+            id: 0,
+            label,
             op,
-        )
+            before: Vec::new(),
+            list_meta_before: Some(before),
+            removed_list: None,
+            draft: None,
+            list_draft: None,
+            reorder: None,
+        })
     }
 
     /// Delete a list on screen and send the delete.
@@ -149,19 +152,17 @@ impl App {
         let focused = self.columns.get(self.focus).map(|c| c.list.id.clone());
         change(&mut self.board);
         self.rebuild_columns_from_board(focused.as_deref());
-        self.send(
-            PendingOperation {
-                id: 0,
-                label,
-                before: Vec::new(),
-                list_meta_before: None,
-                removed_list: Some(backup),
-                draft: None,
-                list_draft: None,
-                reorder: None,
-            },
+        self.send(PendingOperation {
+            id: 0,
+            label,
             op,
-        )
+            before: Vec::new(),
+            list_meta_before: None,
+            removed_list: Some(backup),
+            draft: None,
+            list_draft: None,
+            reorder: None,
+        })
     }
 
     /// Send a new task. Nothing changes on screen until Google answers.
@@ -171,19 +172,17 @@ impl App {
             self.interaction = Interaction::Editing(draft);
             return false;
         }
-        self.send(
-            PendingOperation {
-                id: 0,
-                label: "create",
-                before: Vec::new(),
-                list_meta_before: None,
-                removed_list: None,
-                draft: Some(draft),
-                list_draft: None,
-                reorder: None,
-            },
+        self.send(PendingOperation {
+            id: 0,
+            label: "create",
             op,
-        )
+            before: Vec::new(),
+            list_meta_before: None,
+            removed_list: None,
+            draft: Some(draft),
+            list_draft: None,
+            reorder: None,
+        })
     }
 
     /// Send a new list. Nothing changes on screen until Google answers.
@@ -193,24 +192,23 @@ impl App {
             self.interaction = Interaction::ListEdit(draft);
             return false;
         }
-        self.send(
-            PendingOperation {
-                id: 0,
-                label: "create list",
-                before: Vec::new(),
-                list_meta_before: None,
-                removed_list: None,
-                draft: None,
-                list_draft: Some(draft),
-                reorder: None,
-            },
+        self.send(PendingOperation {
+            id: 0,
+            label: "create list",
             op,
-        )
+            before: Vec::new(),
+            list_meta_before: None,
+            removed_list: None,
+            draft: None,
+            list_draft: Some(draft),
+            reorder: None,
+        })
     }
 
-    fn send(&mut self, mut pending: PendingOperation, op: Op) -> bool {
+    fn send(&mut self, mut pending: PendingOperation) -> bool {
         self.next_operation = self.next_operation.wrapping_add(1);
         pending.id = self.next_operation;
+        let op = pending.op.clone();
         match self.cmds.send(Cmd::Run { id: pending.id, op }) {
             Ok(()) => {
                 self.pending_operation = Some(pending);
@@ -247,6 +245,12 @@ impl App {
     }
 
     fn apply(&mut self, pending: PendingOperation, outcome: Outcome) {
+        if let Some(detail) = outcome_mismatch(&pending.op, &outcome) {
+            let message = format!("{} succeeded but {detail}; refreshing", pending.label);
+            self.restore(pending);
+            self.recover(message);
+            return;
+        }
         // Where the board showed a queued reorder, read before Google's list
         // replaces the local positions.
         let queued = pending
@@ -909,6 +913,203 @@ mod tests {
         assert_eq!(
             app.error.as_deref(),
             Some("move partially completed (1 moved); child failed: cannot move assigned task")
+        );
+        assert!(matches!(cmds.recv().unwrap(), Cmd::Refresh(_)));
+    }
+
+    #[test]
+    fn mismatched_patch_id_does_not_add_a_stray_row() {
+        let (mut app, cmds) = app_with_lists(&["a"]);
+        let _ = cmds.recv().unwrap();
+        app.sync = SyncState::Ready;
+        patch_title(&mut app, "optimistic");
+        let (id, _) = sent(&cmds);
+        let before_ids: Vec<_> = app
+            .board
+            .rows("a")
+            .into_iter()
+            .map(|row| row.task.id)
+            .collect();
+
+        app.on_msg(Msg::Finished {
+            id,
+            result: Ok(Outcome {
+                upserted: vec![(
+                    "a".into(),
+                    Task {
+                        title: "wrong id".into(),
+                        ..task("stray", None, "9", false)
+                    },
+                )],
+                ..Outcome::default()
+            }),
+        });
+
+        let after_ids: Vec<_> = app
+            .board
+            .rows("a")
+            .into_iter()
+            .map(|row| row.task.id)
+            .collect();
+        assert_eq!(after_ids, before_ids);
+        assert!(app.board.task("a", "stray").is_none());
+        assert_ne!(app.board.task("a", "a-cached").unwrap().title, "optimistic");
+        assert_eq!(app.sync, SyncState::Refreshing);
+        assert_eq!(
+            app.error.as_deref(),
+            Some("save succeeded but Google returned a different task; refreshing")
+        );
+        assert!(matches!(cmds.recv().unwrap(), Cmd::Refresh(_)));
+    }
+
+    #[test]
+    fn mismatched_create_parent_does_not_add_a_stray_row() {
+        let (mut app, cmds) = app_with_lists(&["a"]);
+        let _ = cmds.recv().unwrap();
+        app.sync = SyncState::Ready;
+        set_tasks(
+            &mut app,
+            "a",
+            vec![task("parent", None, "1", false)],
+            "parent",
+        );
+        let before_count = app.board.rows("a").len();
+        app.submit_create(
+            Edit {
+                target: EditTarget::New {
+                    list_id: "a".into(),
+                    parent: Some("parent".into()),
+                    selection: Some("parent".into()),
+                },
+                buf: "child".into(),
+                cursor: 5,
+            },
+            Op::Create {
+                list: "a".into(),
+                task: crate::google::CreateTask {
+                    title: "child".into(),
+                    ..Default::default()
+                },
+                parent: Some("parent".into()),
+            },
+        );
+        let (id, _) = sent(&cmds);
+
+        app.on_msg(Msg::Finished {
+            id,
+            result: Ok(Outcome {
+                upserted: vec![(
+                    "a".into(),
+                    Task {
+                        title: "child".into(),
+                        ..task("orphan", None, "0", false)
+                    },
+                )],
+                ..Outcome::default()
+            }),
+        });
+
+        assert_eq!(app.board.rows("a").len(), before_count);
+        assert!(app.board.task("a", "orphan").is_none());
+        assert_eq!(app.sync, SyncState::Refreshing);
+        assert_eq!(
+            app.error.as_deref(),
+            Some("create succeeded but Google returned a task with a different parent; refreshing")
+        );
+        assert!(matches!(cmds.recv().unwrap(), Cmd::Refresh(_)));
+    }
+
+    #[test]
+    fn mismatched_patch_list_id_does_not_add_a_stray_list() {
+        let (mut app, cmds) = app_with_lists(&["a"]);
+        let _ = cmds.recv().unwrap();
+        app.sync = SyncState::Ready;
+        let before = app.board.list("a").cloned().unwrap();
+        app.submit_list_rename(
+            "rename list",
+            Op::PatchList {
+                list: "a".into(),
+                title: "Renamed".into(),
+                etag: String::new(),
+            },
+            before,
+            |board| {
+                if let Some(list) = board.list_mut("a") {
+                    list.title = "Renamed".into();
+                }
+            },
+        );
+        let (id, _) = sent(&cmds);
+        let list_count = app.board.list_ids().len();
+
+        app.on_msg(Msg::Finished {
+            id,
+            result: Ok(Outcome {
+                upserted_lists: vec![TaskList {
+                    id: "stray-list".into(),
+                    title: "Renamed".into(),
+                    ..Default::default()
+                }],
+                ..Outcome::default()
+            }),
+        });
+
+        assert_eq!(app.board.list_ids().len(), list_count);
+        assert!(app.board.list("stray-list").is_none());
+        assert_eq!(
+            app.board.list("a").map(|list| list.title.as_str()),
+            Some("List a")
+        );
+        assert_eq!(app.sync, SyncState::Refreshing);
+        assert_eq!(
+            app.error.as_deref(),
+            Some("rename list succeeded but Google returned a different list; refreshing")
+        );
+        assert!(matches!(cmds.recv().unwrap(), Cmd::Refresh(_)));
+    }
+
+    #[test]
+    fn mismatched_create_list_count_does_not_add_stray_lists() {
+        let (mut app, cmds) = app_with_lists(&["a"]);
+        let _ = cmds.recv().unwrap();
+        app.sync = SyncState::Ready;
+        app.submit_list_create(
+            ListEdit::create(),
+            Op::CreateList {
+                title: "Inbox".into(),
+            },
+        );
+        let (id, _) = sent(&cmds);
+        let list_count = app.board.list_ids().len();
+
+        app.on_msg(Msg::Finished {
+            id,
+            result: Ok(Outcome {
+                upserted_lists: vec![
+                    TaskList {
+                        id: "one".into(),
+                        title: "Inbox".into(),
+                        ..Default::default()
+                    },
+                    TaskList {
+                        id: "two".into(),
+                        title: "Extra".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Outcome::default()
+            }),
+        });
+
+        assert_eq!(app.board.list_ids().len(), list_count);
+        assert!(app.board.list("one").is_none());
+        assert!(app.board.list("two").is_none());
+        assert_eq!(app.sync, SyncState::Refreshing);
+        assert_eq!(
+            app.error.as_deref(),
+            Some(
+                "create list succeeded but Google returned an unexpected list response; refreshing"
+            )
         );
         assert!(matches!(cmds.recv().unwrap(), Cmd::Refresh(_)));
     }
