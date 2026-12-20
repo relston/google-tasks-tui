@@ -83,6 +83,13 @@ pub trait TasksApi {
     fn tasklists(&mut self) -> Result<Vec<TaskList>>;
     /// Every task in a list, including completed and hidden ones.
     fn tasks(&mut self, list_id: &str) -> Result<Vec<Task>>;
+
+    /// Every task in a list, including deleted ones. The default returns the
+    /// same tasks as [`TasksApi::tasks`]; the Google client asks for deleted
+    /// tasks explicitly.
+    fn tasks_including_deleted(&mut self, list_id: &str) -> Result<Vec<Task>> {
+        self.tasks(list_id)
+    }
     /// Patch the given fields of a task; returns it as Google stored it.
     fn patch(
         &mut self,

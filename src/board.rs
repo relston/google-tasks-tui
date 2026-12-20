@@ -298,7 +298,13 @@ fn keyed(tasks: Vec<Task>) -> (Vec<String>, HashMap<String, Task>) {
 }
 
 pub fn ordered(tasks: Vec<Task>) -> Vec<Row> {
-    let mut tasks: Vec<Task> = tasks.into_iter().filter(keep_task).collect();
+    ordered_where(tasks, keep_task)
+}
+
+/// Same order as [`ordered`], keeping the tasks that `keep` accepts.
+/// CLI listings use this to include hidden or deleted tasks on request.
+pub fn ordered_where(tasks: Vec<Task>, keep: impl Fn(&Task) -> bool) -> Vec<Row> {
+    let mut tasks: Vec<Task> = tasks.into_iter().filter(keep).collect();
     tasks.sort_by(|a, b| {
         a.is_done().cmp(&b.is_done()).then_with(|| {
             if a.is_done() {

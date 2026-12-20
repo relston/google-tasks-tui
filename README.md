@@ -217,6 +217,10 @@ unique title. `-f` is global, so it works before or after the subcommand.
 google-tasks-tui lists
 google-tasks-tui -f json lists
 google-tasks-tui tasks --list Inbox
+google-tasks-tui tasks --include-hidden
+google-tasks-tui tasks --include-deleted
+google-tasks-tui -f json tasks --completed-on today --include-hidden
+google-tasks-tui tasks --completed-on 2026-12-20 --list Inbox
 google-tasks-tui get TASK_ID --list Inbox
 google-tasks-tui create --list Inbox --title "Ship CLI" --notes "Phase 3" --due 2026-09-21
 google-tasks-tui update TASK_ID --title "Shipped"
@@ -241,12 +245,32 @@ beside that file still matches, that refresh token may still be reused.
 
 `lists` is a bullet list of titles with ids in backticks. `tasks` is a
 heading per list and GitHub-style checkboxes (`- [ ]` / `- [x]`), with notes
-indented under the item when present. `get` /
+indented under the item when present. Completed tasks show their completion
+time in UTC (`— completed 2026-12-20T15:04:05.000Z`), the same timestamp JSON
+returns. Hidden and deleted tasks are marked `[hidden]` and `[deleted]`.
+Subtasks are indented under their parent; a subtask whose parent is not in
+the output names it with `` (parent `ID`) ``.
+
+By default, `tasks` leaves out deleted tasks and completed tasks that
+`tasks.clear` hid, in both Markdown and JSON. These flags change that:
+
+- `--include-hidden` includes hidden completed tasks, including subtasks.
+- `--include-deleted` includes deleted tasks and asks Google for them with
+  `showDeleted=true`.
+- `--completed-on <today|YYYY-MM-DD>` lists only tasks completed on that day
+  in the local time zone, across every list unless `--list` selects one. It
+  includes hidden completed tasks and subtasks. A completion timestamp is
+  stored in UTC, so the comparison uses the local calendar day.
+
+The TUI board still leaves cleared completed tasks out.
+
+`get` /
 `create` / `update` / `done` / `undone` / `move` print one task as a heading
 plus fields. `list create` / `list update` print one list the same way as
 `lists`. `delete --yes` and `list delete --yes` print nothing. JSON shapes:
-`lists` is an array of `{id, title}`; `tasks --list` is an array of tasks;
-`tasks` is `{ "lists": [ { "list": …, "tasks": […] } ] }`. `cache.json`
+`lists` is an array of `{id, title}`; `tasks --list` is
+`{ "list": …, "tasks": […] }`, so the list is identified the same way as in
+the whole board; `tasks` is `{ "lists": [ { "list": …, "tasks": […] } ] }`. `cache.json`
 wraps those lists with private schema, account, and generation metadata.
 
 `create` can also take `--parent TASK_ID`. `update` sends only the flags you

@@ -38,6 +38,21 @@ impl Client {
         Self { auth, base_url }
     }
 
+    fn list_tasks(&mut self, list_id: &str, include_deleted: bool) -> Result<Vec<Task>> {
+        let mut query = vec![
+            ("showCompleted", "true"),
+            ("showHidden", "true"),
+            ("showAssigned", "true"),
+        ];
+        if include_deleted {
+            query.push(("showDeleted", "true"));
+        }
+        self.get_all(
+            &format!("{}/lists/{}/tasks", self.base_url, pct(list_id)),
+            &query,
+        )
+    }
+
     fn request(
         &mut self,
         safe_to_retry: bool,
@@ -165,14 +180,11 @@ impl TasksApi for Client {
     }
 
     fn tasks(&mut self, list_id: &str) -> Result<Vec<Task>> {
-        self.get_all(
-            &format!("{}/lists/{}/tasks", self.base_url, pct(list_id)),
-            &[
-                ("showCompleted", "true"),
-                ("showHidden", "true"),
-                ("showAssigned", "true"),
-            ],
-        )
+        self.list_tasks(list_id, false)
+    }
+
+    fn tasks_including_deleted(&mut self, list_id: &str) -> Result<Vec<Task>> {
+        self.list_tasks(list_id, true)
     }
 
     fn patch(

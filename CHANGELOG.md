@@ -4,6 +4,23 @@ Notable changes to google-tasks-tui, newest first. Entries are grouped by
 date. Open work is tracked in
 [GitHub issues](https://github.com/relston/google-tasks-tui/issues).
 
+## 2026-12-20
+
+### Added
+
+- CLI `tasks` accepts `--include-hidden` to list completed tasks hidden by
+  `tasks.clear`, `--completed-on <today|YYYY-MM-DD>` to list tasks completed
+  on a local day (including hidden completed tasks and subtasks), and
+  `--include-deleted` to list deleted tasks (#8).
+
+### Changed
+
+- CLI `tasks` Markdown and JSON now return the same tasks for the same
+  flags. Markdown completed tasks include the completion time, and hidden or
+  deleted tasks are marked. Single-list JSON is now
+  `{ "list": …, "tasks": […] }` so it identifies its list, and by default it
+  omits hidden completed tasks like Markdown (#8).
+
 ## 2026-11-30
 
 ### Fixed

@@ -2,11 +2,11 @@
 
 use std::io::{self, Write};
 
-use chrono::NaiveDate;
+use chrono::{NaiveDate, TimeZone};
 use clap::{builder::PossibleValue, ArgGroup, Parser, Subcommand, ValueEnum};
 
 use crate::board::{
-    cross_list_block, eligible_parents, move_ids, ordered, reorder_after, reorder_step,
+    self, cross_list_block, eligible_parents, move_ids, ordered, reorder_after, reorder_step,
     subtask_block, Board,
 };
 use crate::cache;
@@ -14,7 +14,7 @@ use crate::google::{
     auth::Auth, move_tree, Client, CreateTask, Error as ApiError, ListPatch, MoveTask, TaskPatch,
     TasksApi,
 };
-use crate::markdown::{md_lists, md_task, md_task_section};
+use crate::markdown::{md_lists, md_task, md_task_rows};
 use crate::model::{normalize_title, Status, Task, TaskList};
 use crate::paths::Paths;
 
@@ -53,6 +53,16 @@ pub enum Command {
     Tasks {
         #[arg(short, long)]
         list: Option<String>,
+        /// Include completed tasks that Google hid with `tasks.clear`.
+        #[arg(long)]
+        include_hidden: bool,
+        /// Include deleted tasks.
+        #[arg(long)]
+        include_deleted: bool,
+        /// Only tasks completed on this local day: `today` or `YYYY-MM-DD`.
+        /// Includes hidden completed tasks and subtasks.
+        #[arg(long, value_name = "DAY")]
+        completed_on: Option<String>,
     },
     /// Print one task.
     Get {
@@ -258,36 +268,67 @@ fn execute(
                 Format::Md => write_str(out, &md_lists(&lists))?,
             }
         }
-        Command::Tasks { list } => {
-            if let Some(spec) = list {
-                let lists = tasklists(api)?;
-                let list = resolve_list(&lists, &spec)?;
-                let tasks = tasks(api, &list.id)?;
-                match format {
-                    Format::Json => write_json(out, &tasks)?,
-                    Format::Md => write_str(out, &md_task_section(list, &tasks))?,
+        Command::Tasks {
+            list,
+            include_hidden,
+            include_deleted,
+            completed_on,
+        } => {
+            let today = chrono::Local::now().date_naive();
+            let completed_on = completed_on
+                .as_deref()
+                .map(|value| parse_completed_on(value, today))
+                .transpose()?;
+            let options = Listing {
+                include_hidden,
+                include_deleted,
+                completed_on,
+            };
+            let fetch = |api: &mut dyn TasksApi, id: &str| -> Result<Vec<Task>, Error> {
+                if include_deleted {
+                    api.tasks_including_deleted(id).map_err(api_fail)
+                } else {
+                    api.tasks(id).map_err(api_fail)
                 }
+            };
+            let single_list_requested = list.is_some();
+            let selected: Vec<(TaskList, Vec<board::Row>)> = if let Some(spec) = list {
+                let lists = tasklists(api)?;
+                let list = resolve_list(&lists, &spec)?.clone();
+                let tasks = fetch(api, &list.id)?;
+                vec![(list, listing_rows(tasks, &options))]
             } else {
-                let board = load_board(api)?;
-                match format {
-                    Format::Json => {
-                        let lists = board
-                            .into_iter()
-                            .map(|(list, tasks)| cache::CachedList {
-                                list,
-                                tasks: ordered(tasks).into_iter().map(|row| row.task).collect(),
-                            })
-                            .collect();
+                let lists = tasklists(api)?;
+                let mut selected = Vec::with_capacity(lists.len());
+                for list in lists {
+                    let tasks = fetch(api, &list.id)?;
+                    let rows = listing_rows(tasks, &options);
+                    selected.push((list, rows));
+                }
+                selected
+            };
+            match format {
+                Format::Json => {
+                    let lists: Vec<cache::CachedList> = selected
+                        .into_iter()
+                        .map(|(list, rows)| cache::CachedList {
+                            list,
+                            tasks: rows.into_iter().map(|row| row.task).collect(),
+                        })
+                        .collect();
+                    if single_list_requested && lists.len() == 1 {
+                        write_json(out, &lists[0])?;
+                    } else {
                         write_json(out, &cache::Cache { lists })?;
                     }
-                    Format::Md => {
-                        let md = board
-                            .iter()
-                            .map(|(list, tasks)| md_task_section(list, tasks))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        write_str(out, &md)?;
-                    }
+                }
+                Format::Md => {
+                    let md = selected
+                        .iter()
+                        .map(|(list, rows)| md_task_rows(list, rows))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    write_str(out, &md)?;
                 }
             }
         }
@@ -657,14 +698,48 @@ fn tasks(api: &mut impl TasksApi, list_id: &str) -> Result<Vec<Task>, Error> {
     api.tasks(list_id).map_err(api_fail)
 }
 
-fn load_board(api: &mut impl TasksApi) -> Result<Vec<(TaskList, Vec<Task>)>, Error> {
-    let lists = tasklists(api)?;
-    let mut board = Vec::with_capacity(lists.len());
-    for list in lists {
-        let tasks = tasks(api, &list.id)?;
-        board.push((list, tasks));
+/// Which tasks a `tasks` listing includes.
+struct Listing {
+    include_hidden: bool,
+    include_deleted: bool,
+    completed_on: Option<NaiveDate>,
+}
+
+impl Listing {
+    fn keeps(&self, task: &Task) -> bool {
+        if task.deleted && !self.include_deleted {
+            return false;
+        }
+        if let Some(day) = self.completed_on {
+            // A completion-date query includes cleared (hidden) completed tasks.
+            return task.is_done() && completed_on(task, day, &chrono::Local);
+        }
+        !(task.hidden && task.is_done() && !self.include_hidden)
     }
-    Ok(board)
+}
+
+fn listing_rows(tasks: Vec<Task>, options: &Listing) -> Vec<board::Row> {
+    board::ordered_where(tasks, |task| options.keeps(task))
+}
+
+/// Whether a completed task's completion time falls on `day` in `tz`.
+fn completed_on<Tz: TimeZone>(task: &Task, day: NaiveDate, tz: &Tz) -> bool {
+    task.completed
+        .is_some_and(|completed| completed.with_timezone(tz).date_naive() == day)
+}
+
+fn parse_completed_on(value: &str, today: NaiveDate) -> Result<NaiveDate, Error> {
+    if value == "today" {
+        return Ok(today);
+    }
+    NaiveDate::parse_from_str(value, "%Y-%m-%d")
+        .ok()
+        .filter(|day| day.format("%Y-%m-%d").to_string() == value)
+        .ok_or_else(|| {
+            Error::Usage(format!(
+                "--completed-on expects `today` or YYYY-MM-DD, got `{value}`"
+            ))
+        })
 }
 
 fn find_task(
@@ -1262,8 +1337,10 @@ mod tests {
             "# Work (`lw`)\n\n- [x] Ship CLI (`t2`)\n  Phase 3\n  see PR\n"
         );
         let (_, json) = run(&mut api, &["-f", "json", "tasks", "--list", "Work"]);
-        let v: Vec<Task> = serde_json::from_str(json.trim()).unwrap();
-        assert_eq!(v[0].id, "t2");
+        let v: cache::CachedList = serde_json::from_str(json.trim()).unwrap();
+        assert_eq!(v.list.id, "lw");
+        assert_eq!(v.list.title, "Work");
+        assert_eq!(v.tasks[0].id, "t2");
         let (_, board) = run(&mut api, &["-f", "json", "tasks"]);
         let cache: cache::Cache = serde_json::from_str(board.trim()).unwrap();
         assert_eq!(cache.lists.len(), 4);
@@ -1314,6 +1391,241 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["parent", "child", "done"]
         );
+    }
+
+    fn hidden_fixture() -> Fake {
+        let mut api = Fake::new();
+        api.tasks.insert(
+            "lw".into(),
+            vec![
+                Task {
+                    position: "1".into(),
+                    completed: Some("2026-12-20T15:04:05Z".parse().unwrap()),
+                    ..task("parent", "Parent", Status::Completed)
+                },
+                Task {
+                    parent: Some("parent".into()),
+                    position: "1".into(),
+                    hidden: true,
+                    completed: Some("2026-12-20T16:00:00Z".parse().unwrap()),
+                    ..task("hidden-child", "Hidden child", Status::Completed)
+                },
+                Task {
+                    position: "2".into(),
+                    ..task("open", "Open", Status::NeedsAction)
+                },
+                Task {
+                    deleted: true,
+                    completed: Some("2026-12-20T12:00:00Z".parse().unwrap()),
+                    ..task("deleted", "Deleted", Status::Completed)
+                },
+            ],
+        );
+        api.tasks.insert(
+            "l1".into(),
+            vec![Task {
+                hidden: true,
+                completed: Some("2026-12-19T09:00:00Z".parse().unwrap()),
+                ..task("old-hidden", "Old hidden", Status::Completed)
+            }],
+        );
+        api
+    }
+
+    fn json_ids(value: &Value) -> Vec<String> {
+        let mut ids = Vec::new();
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    if let Some(id) = item.get("id").and_then(Value::as_str) {
+                        if item.get("title").is_some() && item.get("status").is_some() {
+                            ids.push(id.to_string());
+                        }
+                    }
+                    ids.extend(json_ids(item));
+                }
+            }
+            Value::Object(map) => {
+                if let Some(tasks) = map.get("tasks") {
+                    ids.extend(json_ids(tasks));
+                }
+                if let Some(lists) = map.get("lists") {
+                    ids.extend(json_ids(lists));
+                }
+            }
+            _ => {}
+        }
+        ids
+    }
+
+    fn md_ids(md: &str) -> Vec<String> {
+        md.lines()
+            .filter(|line| line.trim_start().starts_with("- ["))
+            .filter_map(|line| {
+                let start = line.rfind("(`")? + 2;
+                let end = line[start..].find("`)")? + start;
+                Some(line[start..end].to_string())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn include_hidden_shows_hidden_completed_subtask_in_board_json_and_markdown() {
+        let mut api = hidden_fixture();
+        for format in [vec![], vec!["-f", "json"]] {
+            let mut args = format;
+            args.extend(["tasks", "--include-hidden"]);
+            let (res, out) = run(&mut api, &args);
+            assert!(res.is_ok(), "{res:?}");
+            assert!(out.contains("hidden-child"), "{out}");
+            assert!(out.contains("old-hidden"), "{out}");
+            assert!(
+                !out.contains("\"id\":\"deleted\"") && !out.contains("Deleted ("),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn markdown_and_json_list_the_same_tasks_with_and_without_hidden() {
+        for list_args in [vec![], vec!["--list", "Work"]] {
+            for flags in [
+                vec![],
+                vec!["--include-hidden"],
+                vec!["--include-deleted"],
+                vec!["--include-hidden", "--include-deleted"],
+            ] {
+                let mut api = hidden_fixture();
+                let mut md_args = vec!["tasks"];
+                md_args.extend(list_args.iter().copied());
+                md_args.extend(flags.iter().copied());
+                let mut json_args = vec!["-f", "json"];
+                json_args.extend(md_args.iter().copied());
+
+                let (md_res, md) = run(&mut api, &md_args);
+                let (json_res, json) = run(&mut api, &json_args);
+                assert!(md_res.is_ok(), "{md_args:?}: {md_res:?}");
+                assert!(json_res.is_ok(), "{json_args:?}: {json_res:?}");
+                let value: Value = serde_json::from_str(json.trim()).unwrap();
+                let mut from_json = json_ids(&value);
+                let mut from_md = md_ids(&md);
+                from_json.sort();
+                from_md.sort();
+                assert_eq!(from_md, from_json, "md args {md_args:?}\n{md}\n{json}");
+                if list_args.is_empty() {
+                    assert!(json.contains("\"list\""), "{json}");
+                } else {
+                    assert!(
+                        json.contains("\"Work\"") && json.contains("\"lw\""),
+                        "single-list JSON should identify its list: {json}"
+                    );
+                    assert!(md.contains("# Work (`lw`)"), "{md}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn default_single_list_json_omits_hidden_completed_tasks_like_markdown() {
+        let mut api = hidden_fixture();
+        let (_, json) = run(&mut api, &["-f", "json", "tasks", "--list", "Work"]);
+        assert!(!json.contains("hidden-child"), "{json}");
+        let (_, md) = run(&mut api, &["tasks", "--list", "Work"]);
+        assert!(!md.contains("hidden-child"), "{md}");
+    }
+
+    #[test]
+    fn completed_on_includes_hidden_tasks_and_subtasks_across_lists() {
+        let mut api = hidden_fixture();
+        for format in [vec![], vec!["-f", "json"]] {
+            let mut args = format;
+            args.extend(["tasks", "--completed-on", "2026-12-20"]);
+            let (res, out) = run(&mut api, &args);
+            assert!(res.is_ok(), "{res:?}");
+            assert!(out.contains("hidden-child"), "{out}");
+            assert!(out.contains("parent"), "{out}");
+            assert!(!out.contains("old-hidden"), "{out}");
+            assert!(!out.contains("Open"), "{out}");
+            assert!(!out.contains("Deleted"), "{out}");
+        }
+
+        let (res, out) = run(
+            &mut api,
+            &["tasks", "--list", "l1", "--completed-on", "2026-12-19"],
+        );
+        assert!(res.is_ok(), "{res:?}");
+        assert!(out.contains("old-hidden"), "{out}");
+        assert!(!out.contains("hidden-child"), "{out}");
+
+        let today = chrono::Local::now().date_naive().to_string();
+        let (res, _) = run(&mut api, &["tasks", "--completed-on", "today"]);
+        assert!(res.is_ok(), "today={today}: {res:?}");
+    }
+
+    #[test]
+    fn completed_on_uses_the_local_calendar_day() {
+        use chrono::{FixedOffset, TimeZone};
+        let west = FixedOffset::west_opt(7 * 3600).unwrap();
+        // 2026-12-21 03:30 UTC is 2026-12-20 20:30 at UTC-7.
+        let late = chrono::Utc
+            .with_ymd_and_hms(2026, 12, 21, 3, 30, 0)
+            .unwrap();
+        let task = Task {
+            completed: Some(late),
+            ..task("late", "Late", Status::Completed)
+        };
+        let day = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+        let next = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        assert!(completed_on(&task, day, &west));
+        assert!(!completed_on(&task, next, &west));
+
+        assert_eq!(parse_completed_on("2026-12-20", day).unwrap(), day);
+        assert_eq!(parse_completed_on("today", day).unwrap(), day);
+        assert!(matches!(
+            parse_completed_on("yesterday", day),
+            Err(Error::Usage(_))
+        ));
+    }
+
+    #[test]
+    fn markdown_completed_tasks_include_completion_time_and_list() {
+        let mut api = hidden_fixture();
+        let (_, md) = run(&mut api, &["tasks", "--include-hidden"]);
+        assert!(md.contains("# Work (`lw`)"), "{md}");
+        let line = md
+            .lines()
+            .find(|line| line.contains("Hidden child"))
+            .unwrap();
+        assert!(line.contains("- [x]"), "{line}");
+        assert!(line.contains("2026-12-20T16:00:00.000Z"), "{line}");
+        assert!(line.contains("hidden"), "{line}");
+    }
+
+    #[test]
+    fn include_deleted_lists_deleted_tasks_and_marks_them() {
+        let mut api = hidden_fixture();
+        let (res, md) = run(&mut api, &["tasks", "--list", "Work", "--include-deleted"]);
+        assert!(res.is_ok(), "{res:?}");
+        let line = md.lines().find(|line| line.contains("Deleted")).unwrap();
+        assert!(line.contains("deleted"), "{line}");
+
+        let (res, json) = run(
+            &mut api,
+            &["-f", "json", "tasks", "--list", "Work", "--include-deleted"],
+        );
+        assert!(res.is_ok(), "{res:?}");
+        let value: Value = serde_json::from_str(json.trim()).unwrap();
+        let ids = json_ids(&value);
+        assert!(ids.iter().any(|id| id == "deleted"), "{json}");
+        assert!(json.contains("\"deleted\":true"), "{json}");
+    }
+
+    #[test]
+    fn invalid_completed_on_is_a_usage_error() {
+        let mut api = hidden_fixture();
+        let (res, _) = run(&mut api, &["tasks", "--completed-on", "2026-13-40"]);
+        assert!(matches!(res, Err(Error::Usage(_))), "{res:?}");
+        assert_eq!(res.unwrap_err().exit_code(), 2);
     }
 
     #[test]

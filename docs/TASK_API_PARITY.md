@@ -44,6 +44,11 @@ Service endpoint: `https://tasks.googleapis.com`
   `Shift+d` (y/n confirm). Google marks them hidden; the board drops hidden
   completed tasks so a refresh does not bring them back. CLI clear is still
   unsupported. Hiding completed tasks with `v` remains local display only.
+- **`tasks.list`:** CLI `tasks --include-deleted` calls it with
+  `showDeleted=true`. Other calls request completed, hidden, and assigned
+  tasks and leave deleted tasks out. CLI `tasks --include-hidden` and
+  `--completed-on` show hidden completed tasks; the TUI board still drops
+  them.
 - **Due time and recurrence:** The Task resource exposes `due` as a date
   only (any time portion is discarded). There is no recurrence field, so
   repeating tasks from the Tasks/Calendar UI cannot be read or written

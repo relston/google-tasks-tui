@@ -20,23 +20,47 @@ pub fn md_lists(lists: &[TaskList]) -> String {
 }
 
 pub fn md_task_section(list: &TaskList, tasks: &[Task]) -> String {
+    md_task_rows(list, &board::ordered(tasks.to_vec()))
+}
+
+/// Markdown for rows that a CLI listing has already filtered and ordered.
+pub fn md_task_rows(list: &TaskList, rows: &[board::Row]) -> String {
     let mut output = format!(
         "# {} ({})\n",
         markdown_text(&single_line(&list.title)),
         code_span(&list.id)
     );
-    let rows = board::ordered(tasks.to_vec());
     if !rows.is_empty() {
         output.push('\n');
         for row in rows {
-            let task = row.task;
+            let task = &row.task;
             let mark = if task.is_done() { "x" } else { " " };
             let indent = if row.depth > 0 { "  " } else { "" };
             output.push_str(&format!(
-                "{indent}- [{mark}] {} ({})\n",
+                "{indent}- [{mark}] {} ({})",
                 markdown_text(&single_line(&task.title)),
                 code_span(&task.id)
             ));
+            if task.is_done() {
+                if let Some(completed) = task.completed {
+                    output.push_str(&format!(
+                        " — completed {}",
+                        completed.format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                    ));
+                }
+            }
+            if row.depth == 0 {
+                if let Some(parent) = &task.parent {
+                    output.push_str(&format!(" (parent {})", code_span(parent)));
+                }
+            }
+            if task.hidden {
+                output.push_str(" [hidden]");
+            }
+            if task.deleted {
+                output.push_str(" [deleted]");
+            }
+            output.push('\n');
             if let Some(notes) = task
                 .notes
                 .as_deref()
