@@ -1,6 +1,6 @@
 # Maintainer: Ryan Elston <ryan@ryanelston.com>
 pkgname=google-tasks-tui
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Terminal UI and scriptable CLI for Google Tasks"
 arch=('x86_64' 'aarch64')

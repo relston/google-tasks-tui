@@ -4,7 +4,7 @@ Notable changes to google-tasks-tui, newest first. Entries are grouped by
 date. Open work is tracked in
 [GitHub issues](https://github.com/relston/google-tasks-tui/issues).
 
-## 2026-12-20
+## 0.2.0 - 2026-12-20
 
 ### Added
 
@@ -19,9 +19,8 @@ date. Open work is tracked in
   flags. Markdown completed tasks include the completion time, and hidden or
   deleted tasks are marked. Single-list JSON is now
   `{ "list": …, "tasks": […] }` so it identifies its list, and by default it
-  omits hidden completed tasks like Markdown (#8).
-
-## 2026-11-30
+  omits hidden completed tasks like Markdown (#8). Scripts that read
+  single-list JSON as a bare array need to read its `tasks` field instead.
 
 ### Fixed
 
@@ -30,7 +29,7 @@ date. Open work is tracked in
   parent, or list no longer appends a stray row; the board restores the
   pre-mutation copy and enters read-only recovery (#1).
 
-## 2026-11-25
+## 0.1.0 - 2026-11-25
 
 ### Changed
 
